@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Ниндзя: прототип механики</title>
+<meta name="claude:search" content="Прототип физического платформера в духе N: ниндзя бегает, прыгает, отталкивается от стен, собирает золото, нажимает переключатель и уходит в дверь. Три тестовых уровня, мины и дроны, сенсорные кнопки для телефона и управление стрелками. Минималистичная серая векторная графика.">
+<style>
+:root{--bg:#c9c8bf;--tile:#6f7080;--ink:#111}
+html,body{margin:0;height:100%;background:#2a2b31;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+canvas{display:block;width:100vw;height:100vh;height:100dvh}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+{
+const T=24,COLS=32,ROWS=18,W=COLS*T,H=ROWS*T,R=10;
+// Physics constants (per 60Hz tick)
+const P={gFall:0.26,gJump:0.1,jump:4.7,wjX:3.1,wjY:4.3,accG:0.24,accA:0.14,max:4.1,fric:0.8,drag:0.995,slide:1.7,term:13,death:10.5};
+
+const LEVELS=[
+{name:"Разминка",map:[
+"################################",
+"#..............................#",
+"#..............................#",
+"#..............................#",
+"#...G..............E...........#",
+"#..#####.........#####.........#",
+"#..............................#",
+"#..........G............S......#",
+"#.........####.........####....#",
+"#..............................#",
+"#..............................#",
+"#....G...............G.........#",
+"#...####............####.......#",
+"#..............................#",
+"#...........G..............G...#",
+"#..........####...........####.#",
+"#.P.....M...ab.......M.........#",
+"################################"]},
+{name:"Стены",map:[
+"################################",
+"#..............................#",
+"#...E.....G..........G.........#",
+"#########....########....#######",
+"#.......#....#......#....#.....#",
+"#.......#.G..#......#..G.#.....#",
+"#.......#....#......#....#.....#",
+"#.......#....#......#....#.....#",
+"#.......#..G.#......#.G..#.....#",
+"#.......#....#......#....#.....#",
+"#.......#....#......#....#.....#",
+"#.......#....#..G...#....#.....#",
+"#.......#....#.####.#....#.....#",
+"#.......#....#......#....#.....#",
+"#..............................#",
+"#..P..................M.......S#",
+"#..............................#",
+"################################"]},
+{name:"Мины и дроны",map:[
+"################################",
+"#..............................#",
+"#..G......................G..E.#",
+"#.#####.......M.......#########",
+"#..............................#",
+"#.........H....................#",
+"#.....####...........####......#",
+"#..............M...............#",
+"#..G.......................G...#",
+"#..###.......######.......###..#",
+"#..............................#",
+"#.....V..............V.........#",
+"#..........M...........M.......#",
+"#.......#######...#######......#",
+"#..............................#",
+"#..P.......G..........G....S...#",
+"#......M.......ab.........M....#",
+"################################"]}
+];
+
+const POLY={'#':[[0,0],[T,0],[T,T],[0,T]],a:[[0,T],[T,0],[T,T]],b:[[0,0],[T,T],[0,T]],c:[[0,0],[T,0],[0,T]],d:[[0,0],[T,0],[T,T]]};
+
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let cw=0,ch=0,dpr=1,scale=1,ox=0,oy=0;
+function resize(){dpr=Math.min(window.devicePixelRatio||1,2);cw=innerWidth;ch=innerHeight;cv.width=cw*dpr;cv.height=ch*dpr;
+ scale=Math.min(cw/W,(ch-30)/H);ox=(cw-W*scale)/2;oy=Math.max(30,(ch-H*scale)/2);}
+addEventListener('resize',resize);resize();
+
+let grid,ents,pl,state,lvl=0,timeLeft,goldTot,goldGot,doorOpen,parts=[],stateT=0,deaths=0;
+function tileAt(c,r){if(c<0||r<0||c>=COLS||r>=ROWS)return'#';const ch=grid[r][c];return POLY[ch]?ch:null;}
+function load(i){
+ lvl=i;const m=LEVELS[i].map.map(r=>(r+'#'.repeat(COLS)).slice(0,COLS).split(''));
+ grid=m;ents=[];goldTot=0;goldGot=0;doorOpen=false;parts=[];timeLeft=90;
+ for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){const k=m[r][c];const x=c*T+T/2,y=r*T+T/2;
+  if(k==='P')pl={x,y:y+T/2-R-0.5,vx:0,vy:0,ground:false,wall:0,run:0,face:1,coy:0,buf:0,jumping:false};
+  else if(k==='G'){ents.push({t:'gold',x,y,on:true});goldTot++;}
+  else if(k==='S')ents.push({t:'switch',x,y:y+T/2-4,on:true});
+  else if(k==='E')ents.push({t:'exit',x,y});
+  else if(k==='M')ents.push({t:'mine',x,y:y+T/2-5});
+  else if(k==='H')ents.push({t:'drone',x,y,dx:1.6,dy:0});
+  else if(k==='V')ents.push({t:'drone',x,y,dx:0,dy:1.6});
+  if(!POLY[k])m[r][c]='.';
+ }
+ state='play';stateT=0;
+}
+
+function closest(poly,ox_,oy_,px,py){
+ let best=1e9,bx=0,by=0,inside=true;const n=poly.length;
+ for(let i=0;i<n;i++){const ax=ox_+poly[i][0],ay=oy_+poly[i][1],bx2=ox_+poly[(i+1)%n][0],by2=oy_+poly[(i+1)%n][1];
+  const ex=bx2-ax,ey=by2-ay;let t=((px-ax)*ex+(py-ay)*ey)/(ex*ex+ey*ey);t=t<0?0:t>1?1:t;
+  const qx=ax+ex*t,qy=ay+ey*t,d=(px-qx)**2+(py-qy)**2;if(d<best){best=d;bx=qx;by=qy;}
+  if((ex*(py-ay)-ey*(px-ax))<0)inside=false; // polygons are clockwise in screen coords
+ }
+ return {x:bx,y:by,d:Math.sqrt(best),inside};
+}
+function solidPoint(x,y){const c=Math.floor(x/T),r=Math.floor(y/T),k=tileAt(c,r);if(!k)return false;return closest(POLY[k],c*T,r*T,x,y).inside;}
+
+function collide(e){
+ let impact=0;
+ for(let it=0;it<3;it++){let any=false;
+  const c0=Math.floor((e.x-R)/T),c1=Math.floor((e.x+R)/T),r0=Math.floor((e.y-R)/T),r1=Math.floor((e.y+R)/T);
+  for(let r=r0;r<=r1;r++)for(let c=c0;c<=c1;c++){const k=tileAt(c,r);if(!k)continue;
+   const q=closest(POLY[k],c*T,r*T,e.x,e.y);if(!q.inside&&q.d>=R)continue;if(q.d<1e-6)continue;
+   let nx=(e.x-q.x)/q.d,ny=(e.y-q.y)/q.d;if(q.inside){nx=-nx;ny=-ny;}
+   e.x=q.x+nx*R;e.y=q.y+ny*R;
+   const vn=e.vx*nx+e.vy*ny;if(vn<0){impact=Math.max(impact,-vn);e.vx-=vn*nx;e.vy-=vn*ny;}
+   if(ny<-0.5)e.ground=true;any=true;}
+  if(!any)break;}
+ return impact;
+}
+
+// Input
+const keys={},touch={L:false,R:false,J:false};let jumpWas=false;
+addEventListener('keydown',e=>{keys[e.code]=true;if(e.code==='KeyR')restart();if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code))e.preventDefault();anyTap();});
+addEventListener('keyup',e=>{keys[e.code]=false;});
+const ptrs=new Map();
+function zone(x,y){
+ if(y<oy&&x>cw-70)return'restart';
+ if(x<cw/2){return x<btnL().x+ (btnR().x-btnL().x)/2?'L':'R';}
+ return'J';}
+function btnL(){const s=Math.min(1,cw/700);return{x:30+55*s,y:ch-30-55*s,r:52*s};}
+function btnR(){const s=Math.min(1,cw/700),l=btnL();return{x:l.x+125*s,y:l.y,r:52*s};}
+function btnJ(){const s=Math.min(1,cw/700);return{x:cw-40-62*s,y:ch-30-62*s,r:62*s};}
+function updTouch(){touch.L=touch.R=touch.J=false;for(const z of ptrs.values())if(z in touch)touch[z]=true;}
+cv.addEventListener('pointerdown',e=>{e.preventDefault();const z=zone(e.clientX,e.clientY);if(z==='restart'){restart();return;}ptrs.set(e.pointerId,z);updTouch();anyTap();try{cv.setPointerCapture(e.pointerId)}catch(_){}});
+cv.addEventListener('pointermove',e=>{if(!ptrs.has(e.pointerId))return;const z=zone(e.clientX,e.clientY);if(z!=='restart'){ptrs.set(e.pointerId,z);updTouch();}});
+const up=e=>{ptrs.delete(e.pointerId);updTouch();};
+cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+
+function anyTap(){ if(state==='dead'&&stateT>30)load(lvl); else if(state==='won'&&stateT>40)load((lvl+1)%LEVELS.length); }
+function restart(){load(lvl);}
+
+function die(){if(state!=='play')return;state='dead';stateT=0;deaths++;
+ for(let i=0;i<40;i++){const a=Math.random()*6.28,s=Math.random()*5+1;parts.push({x:pl.x,y:pl.y,vx:Math.cos(a)*s+pl.vx*0.5,vy:Math.sin(a)*s-2+pl.vy*0.3,l:60+Math.random()*60});}}
+
+function step(){
+ stateT++;
+ for(const p of parts){p.vy+=0.2;p.x+=p.vx;p.y+=p.vy;p.l--;if(solidPoint(p.x,p.y)){p.x-=p.vx;p.y-=p.vy;p.vx*=-0.4;p.vy*=-0.4;}}
+ parts=parts.filter(p=>p.l>0);
+ for(const e of ents)if(e.t==='drone'){const nx=e.x+e.dx*7+Math.sign(e.dx)*4,ny=e.y+e.dy*7+Math.sign(e.dy)*4;
+  if(solidPoint(nx,ny)){e.dx=-e.dx;e.dy=-e.dy;}e.x+=e.dx;e.y+=e.dy;}
+ if(state!=='play')return;
+ timeLeft-=1/60;if(timeLeft<=0){timeLeft=0;die();return;}
+ const L=keys.ArrowLeft||keys.KeyA||touch.L,Rr=keys.ArrowRight||keys.KeyD||touch.R,J=keys.ArrowUp||keys.KeyZ||keys.Space||keys.KeyW||touch.J;
+ const dir=(Rr?1:0)-(L?1:0);
+ if(J&&!jumpWas)pl.buf=6;jumpWas=J;
+ const wl=solidPoint(pl.x-R-3,pl.y)||solidPoint(pl.x-R-3,pl.y+5),wr=solidPoint(pl.x+R+3,pl.y)||solidPoint(pl.x+R+3,pl.y+5);
+ pl.wall=pl.ground?0:(wl?1:wr?-1:0); // direction away from wall
+ if(pl.ground)pl.coy=6;else pl.coy--;
+ if(pl.buf>0){
+  if(pl.coy>0){pl.vy=-P.jump;pl.coy=0;pl.buf=0;pl.jumping=true;}
+  else if(pl.wall){pl.vx=pl.wall*P.wjX;pl.vy=-P.wjY;pl.buf=0;pl.jumping=true;pl.face=pl.wall;}
+ }
+ pl.buf--;
+ if(pl.ground){ if(dir){ if(Math.sign(pl.vx)!==dir||Math.abs(pl.vx)<P.max)pl.vx+=dir*P.accG; if(Math.abs(pl.vx)>P.max)pl.vx*=0.95; } else pl.vx*=P.fric; }
+ else { if(dir&&(Math.sign(pl.vx)!==dir||Math.abs(pl.vx)<P.max))pl.vx+=dir*P.accA; pl.vx*=P.drag; }
+ if(dir)pl.face=dir;
+ let g=P.gFall;if(pl.jumping&&J&&pl.vy<0)g=P.gJump;else pl.jumping=false;
+ pl.vy+=g;
+ if(pl.wall&&dir===-pl.wall&&pl.vy>P.slide)pl.vy=Math.max(P.slide,pl.vy*0.85);
+ if(pl.vy>P.term)pl.vy=P.term;
+ pl.ground=false;let imp=0;
+ for(let s=0;s<2;s++){pl.x+=pl.vx/2;pl.y+=pl.vy/2;imp=Math.max(imp,collide(pl));}
+ if(imp>P.death){die();return;}
+ pl.run+=Math.abs(pl.vx);
+ for(const e of ents){const d=Math.hypot(e.x-pl.x,e.y-pl.y);
+  if(e.t==='gold'&&e.on&&d<R+7){e.on=false;goldGot++;timeLeft+=2;}
+  else if(e.t==='switch'&&e.on&&d<R+8){e.on=false;doorOpen=true;}
+  else if(e.t==='exit'&&doorOpen&&d<R+8){state='won';stateT=0;}
+  else if(e.t==='mine'&&d<R+4){die();return;}
+  else if(e.t==='drone'&&d<R+9){die();return;}}
+}
+
+// Render
+function drawNinja(x,y){
+ const f=pl.face,ph=pl.run*0.12,air=!pl.ground;
+ ctx.strokeStyle='#111';ctx.fillStyle='#111';ctx.lineWidth=2.2;ctx.lineCap='round';
+ const hx=x+f*1,hy=y-6;ctx.beginPath();ctx.arc(hx,hy,3.6,0,7);ctx.fill();
+ ctx.beginPath();ctx.moveTo(hx-f*3,hy-1);ctx.lineTo(hx-f*8,hy-3+Math.sin(ph*2)*2);ctx.stroke(); // headband
+ ctx.beginPath();ctx.moveTo(x,y-2);ctx.lineTo(x,y+3);
+ let l1,l2,a1,a2;
+ if(pl.wall&&air){l1=[-pl.wall*5,9];l2=[-pl.wall*2,10];a1=[-pl.wall*6,-4];a2=[-pl.wall*5,1];}
+ else if(air){l1=[f*5,7];l2=[-f*4,9];a1=[f*6,-5];a2=[-f*6,-3];}
+ else if(Math.abs(pl.vx)>0.3){const s=Math.sin(ph);l1=[s*6,9];l2=[-s*6,9];a1=[-s*5,2];a2=[s*5,2];}
+ else{l1=[3,10];l2=[-3,10];a1=[4,3];a2=[-4,3];}
+ for(const l of[l1,l2]){ctx.moveTo(x,y+3);ctx.lineTo(x+l[0],y+l[1]);}
+ for(const a of[a1,a2]){ctx.moveTo(x,y-1);ctx.lineTo(x+a[0],y+a[1]);}
+ ctx.stroke();
+}
+function draw(){
+ ctx.setTransform(dpr,0,0,dpr,0,0);ctx.fillStyle='#2a2b31';ctx.fillRect(0,0,cw,ch);
+ // HUD
+ ctx.fillStyle='#e8e6dc';ctx.font='600 14px system-ui,sans-serif';ctx.textBaseline='middle';
+ ctx.fillText(`${lvl+1}/${LEVELS.length} · ${LEVELS[lvl].name}   золото ${goldGot}/${goldTot}   смерти ${deaths}`,ox+4,oy/2);
+ const bw=Math.min(220,cw*0.25),bx=cw-70-bw-10;ctx.fillStyle='#55565e';ctx.fillRect(bx,oy/2-5,bw,10);
+ ctx.fillStyle=timeLeft<15?'#ff6f59':'#e6f5c8';ctx.fillRect(bx,oy/2-5,bw*Math.min(1,timeLeft/90),10);
+ ctx.fillStyle='#e8e6dc';ctx.font='600 20px system-ui';ctx.textAlign='center';ctx.fillText('↻',cw-35,oy/2);ctx.textAlign='left';
+ ctx.save();ctx.translate(ox,oy);ctx.scale(scale,scale);
+ ctx.fillStyle='#c9c8bf';ctx.fillRect(0,0,W,H);
+ ctx.fillStyle='#6f7080';
+ for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){const k=tileAt(c,r);if(!k)continue;const p=POLY[k];
+  ctx.beginPath();ctx.moveTo(c*T+p[0][0],r*T+p[0][1]);for(let i=1;i<p.length;i++)ctx.lineTo(c*T+p[i][0],r*T+p[i][1]);ctx.closePath();ctx.fill();}
+ const tk=performance.now()/1000;
+ for(const e of ents){
+  if(e.t==='gold'&&e.on){ctx.fillStyle='#e0b520';ctx.fillRect(e.x-5,e.y-5,10,10);ctx.fillStyle='#fff3a8';ctx.fillRect(e.x-5,e.y-5,4,4);}
+  else if(e.t==='switch'){ctx.fillStyle='#3d3e48';ctx.fillRect(e.x-8,e.y-2,16,6);ctx.fillStyle=e.on?'#5ad36a':'#888';ctx.fillRect(e.x-4,e.y-6,8,4);}
+  else if(e.t==='exit'){ctx.fillStyle='#3d3e48';ctx.fillRect(e.x-10,e.y-12,20,24);ctx.fillStyle=doorOpen?'#e6f5c8':'#8a8b95';ctx.fillRect(e.x-7,e.y-9,14,21);
+   if(!doorOpen){ctx.fillStyle='#3d3e48';ctx.fillRect(e.x-1,e.y-9,2,21);}}
+  else if(e.t==='mine'){ctx.fillStyle='#c0262d';ctx.beginPath();ctx.arc(e.x,e.y,4,0,7);ctx.fill();ctx.strokeStyle='#111';ctx.lineWidth=1.2;
+   ctx.beginPath();for(let i=0;i<4;i++){const a=i*Math.PI/4+tk;ctx.moveTo(e.x+Math.cos(a)*6,e.y+Math.sin(a)*6);ctx.lineTo(e.x-Math.cos(a)*6,e.y-Math.sin(a)*6);}ctx.stroke();}
+  else if(e.t==='drone'){ctx.fillStyle='#22232a';ctx.beginPath();ctx.arc(e.x,e.y,9,0,7);ctx.fill();ctx.fillStyle='#ff6f59';
+   const ex=e.dx?Math.sign(e.dx):0,ey=e.dy?Math.sign(e.dy):0;ctx.beginPath();ctx.arc(e.x+ex*4,e.y+ey*4,3,0,7);ctx.fill();}
+ }
+ if(state!=='dead')drawNinja(pl.x,pl.y);
+ ctx.fillStyle='#111';for(const p of parts)ctx.fillRect(p.x-1.5,p.y-1.5,3,3);
+ if(state!=='play'){ctx.fillStyle='rgba(20,20,26,0.55)';ctx.fillRect(0,H/2-34,W,68);ctx.fillStyle='#fff';ctx.textAlign='center';ctx.font='700 24px system-ui';
+  ctx.fillText(state==='dead'?'Ниндзя погиб':(lvl===LEVELS.length-1?'Все уровни пройдены!':'Уровень пройден'),W/2,H/2-8);
+  ctx.font='15px system-ui';ctx.fillText('Нажми любую кнопку',W/2,H/2+16);ctx.textAlign='left';}
+ ctx.restore();
+ // touch buttons
+ const coarse=matchMedia('(pointer:coarse)').matches||ptrs.size>0;
+ if(coarse){for(const [b,lab,on] of [[btnL(),'◀',touch.L],[btnR(),'▶',touch.R],[btnJ(),'▲',touch.J]]){
+  ctx.fillStyle=on?'rgba(230,245,200,0.45)':'rgba(255,255,255,0.16)';ctx.beginPath();ctx.arc(b.x,b.y,b.r,0,7);ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,0.8)';ctx.font=`700 ${b.r*0.6}px system-ui`;ctx.textAlign='center';ctx.fillText(lab,b.x,b.y+1);ctx.textAlign='left';}}
+ else{ctx.fillStyle='#9a9aa2';ctx.font='13px system-ui';ctx.fillText('← → бег · ↑ / пробел прыжок (держи — выше) · R заново',ox+4,Math.min(ch-12,oy+H*scale+18));}
+ if(ch>cw){ctx.fillStyle='#e8e6dc';ctx.font='600 15px system-ui';ctx.textAlign='center';ctx.fillText('Поверни телефон горизонтально',cw/2,oy+H*scale+30);ctx.textAlign='left';}
+}
+
+let last=performance.now(),acc=0;
+function loop(now){acc+=Math.min(100,now-last);last=now;while(acc>=1000/60){step();acc-=1000/60;}draw();requestAnimationFrame(loop);}
+function start(d){load(Math.min(d&&d.lvl|0,LEVELS.length-1)||0);requestAnimationFrame(loop);}
+window.claude?.hot?.snapshot?.(()=>({lvl}));
+window.claude?.hot?.ready?window.claude.hot.ready(start):start(window.claude?.hot?.data??{});
+}
+</script>
+</body>
+</html>
